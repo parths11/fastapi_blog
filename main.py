@@ -1,22 +1,25 @@
-from typing import Annotated
 from contextlib import asynccontextmanager
+from typing import Annotated
 
-from fastapi import FastAPI, Request, HTTPException, status, Depends
-from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.exception_handlers import (
+    http_exception_handler,
+    request_validation_exception_handler,
+)
 from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
-
+from sqlalchemy.sql.functions import count
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import models
+from config import settings
 from database import Base, engine, get_db
-
 from routers import posts, users
+
 
 # Lifespan context manager: replaces the deprecated @app.on_event("startup"/"shutdown").
 # FastAPI calls this once on startup (before yield) and once on shutdown (after yield).
@@ -29,6 +32,7 @@ async def lifespan(_app: FastAPI):
         await conn.run_sync(Base.metadata.create_all)
     yield
     await engine.dispose()
+
 
 app = FastAPI(lifespan=lifespan)
 
@@ -52,22 +56,36 @@ app.include_router(posts.router, prefix="/api/posts", tags=["posts"])
 @app.get("/", include_in_schema=False, name="home")
 @app.get("/posts", include_in_schema=False, name="posts")
 async def home(request: Request, db: Annotated[AsyncSession, Depends(get_db)]):
+    count_result = await db.execute(select(func.count()).select_from(models.Post))
+    total = count_result.scalar() or 0
+
     result = await db.execute(
         select(models.Post)
         .options(selectinload(models.Post.author))
-        .order_by(models.Post.date_posted.desc()),
+        .order_by(models.Post.date_posted.desc())
+        .limit(settings.posts_per_page),
     )
     posts = result.scalars().all()
+
+    has_more = len(posts) < total
+
     return templates.TemplateResponse(
         request,
         "home.html",
-        {"posts": posts, "title": "Home"},
+        {
+            "posts": posts,
+            "title": "Home",
+            "limit": settings.posts_per_page,
+            "has_more": has_more,
+        },
     )
 
 
 ## post page
 @app.get("/posts/{post_id}", include_in_schema=False)
-async def post_page(request: Request, post_id: int, db: Annotated[AsyncSession, Depends(get_db)]):
+async def post_page(
+    request: Request, post_id: int, db: Annotated[AsyncSession, Depends(get_db)]
+):
     result = await db.execute(
         select(models.Post)
         .options(selectinload(models.Post.author))
@@ -98,24 +116,43 @@ async def user_posts_page(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
         )
-    
+
+    count_result = await db.execute(
+        select(func.count())
+        .select_from(models.Post)
+        .where(models.Post.user_id == user_id),
+    )
+    total = count_result.scalar() or 0
+
     result = await db.execute(
         select(models.Post)
         .options(selectinload(models.Post.author))
         .where(models.Post.user_id == user_id)
-        .order_by(models.Post.date_posted.desc()),
+        .order_by(models.Post.date_posted.desc())
+        .limit(settings.posts_per_page),
     )
     posts = result.scalars().all()
+
+    has_more = len(posts) < total
+
     return templates.TemplateResponse(
         request,
         "user_posts.html",
-        {"posts": posts, "user": user, "title": f"{user.username}'s Posts"},
+        {
+            "posts": posts,
+            "user": user,
+            "title": f"{user.username}'s Posts",
+            "limit": settings.posts_per_page,
+            "has_more": has_more,
+        },
     )
 
 
 ## StarletteHTTPException Handler
 @app.exception_handler(StarletteHTTPException)
-async def general_http_exception_handler(request: Request, exception: StarletteHTTPException):
+async def general_http_exception_handler(
+    request: Request, exception: StarletteHTTPException
+):
 
     if request.url.path.startswith("/api"):
         # return JSONResponse(
@@ -123,13 +160,13 @@ async def general_http_exception_handler(request: Request, exception: StarletteH
         #     content={"detail": message},
         # )
         return await http_exception_handler(request, exception)
-    
+
     message = (
         exception.detail
         if exception.detail
         else "An error occurred. Please check your request and try again."
     )
-    
+
     return templates.TemplateResponse(
         request,
         "error.html",
@@ -172,14 +209,16 @@ async def account_page(request: Request):
 
 ## RequestValidationError Handler
 @app.exception_handler(RequestValidationError)
-async def validation_excetion_handler(request: Request, exception: RequestValidationError):
+async def validation_excetion_handler(
+    request: Request, exception: RequestValidationError
+):
     if request.url.path.startswith("/api"):
         # return JSONResponse(
         #     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         #     content={"detail": exception.errors(),}
         # )
         return await request_validation_exception_handler(request, exception)
-    
+
     return templates.TemplateResponse(
         request,
         "error.html",
